@@ -51,11 +51,7 @@ Route::middleware(['auth:sanctum'])->prefix('kabaya/mobile')->group(function () 
   Route::get('/services/sb/get-pdf/{id}', [SBController::class, 'getPdf']);
   Route::get('/services/sb/preview-pdf/{id}', [SBController::class, 'previewPdf']);
 
-  Route::get('/link-systems', [LinkSystemController::class, 'getLinkSystem']);
-
   Route::post('/settings/change-pin', [ChangePinController::class, 'changePin']);
-
-  Route::get('/demographics', [DemographicController::class, 'index']);
 
   Route::post('/delete-request', [DeleteAccountController::class, 'store']);
   Route::get('/delete-request', [DeleteAccountController::class, 'status']);
@@ -69,8 +65,9 @@ Route::middleware(['guest'])->prefix('kabaya/mobile')->group(function () {
 
   Route::post('/sign-in', [SignInController::class, 'signIn']);
   Route::post('/sign-in/verify-otp', [SignInController::class, 'verifyOtp']);
-
-  Route::post('/login-guest', [SignInController::class, 'loginGuest']);
 });
 
 Route::post('/resend-otp', [GlobalController::class, 'resendOtp']);
+
+Route::get('/kabaya/mobile/link-systems', [LinkSystemController::class, 'getLinkSystem']);
+Route::get('/kabaya/mobile/demographics', [DemographicController::class, 'index']);
