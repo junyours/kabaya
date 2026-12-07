@@ -21,4 +21,6 @@ Route::middleware(['auth:sanctum', 'role:super_admin'])->prefix('super-admin')->
   Route::get('/users/get-admin', [UserController::class, 'getAdmin']);
   Route::post('/users/add-admin', [UserController::class, 'addAdmin']);
   Route::post('/users/update-admin/{id}', [UserController::class, 'updateAdmin']);
+
+  Route::get('/users/resident', [UserController::class, 'resident']);
 });

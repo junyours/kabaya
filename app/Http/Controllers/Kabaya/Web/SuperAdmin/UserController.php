@@ -171,4 +171,9 @@ class UserController extends Controller
             ],
         ]);
     }
+
+    public function resident()
+    {
+        return Inertia::render('app/super-admin/users/resident');
+    }
 }

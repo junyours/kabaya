@@ -57,6 +57,11 @@ const navSuperAdmin: NavGroup[] = [
                 url: "/super-admin/users/admin",
                 icon: Users,
             },
+             {
+                title: "Resident",
+                url: "/super-admin/users/resident",
+                icon: Users,
+            },
         ],
     },
     {
