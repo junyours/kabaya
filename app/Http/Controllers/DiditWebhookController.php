@@ -8,7 +8,9 @@ use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Throwable;
 
 class DiditWebhookController extends Controller
 {
@@ -20,10 +22,11 @@ class DiditWebhookController extends Controller
     public function handle(Request $request)
     {
         $payload = $request->getContent();
-
         $signature = $request->header('X-Signature-V2');
 
         if (!$this->isValidSignature($payload, $signature)) {
+            Log::warning('Didit webhook: Invalid signature');
+
             return response()->json([
                 'message' => 'Invalid signature',
             ], 401);
@@ -31,13 +34,13 @@ class DiditWebhookController extends Controller
 
         $data = json_decode($payload, true);
 
-        if (!$data) {
+        if (!is_array($data)) {
             return response()->json([
                 'message' => 'Invalid payload',
             ], 400);
         }
 
-        $userId = $data['vendor_data'];
+        $userId = data_get($data, 'vendor_data');
 
         if (!$userId) {
             return response()->json([
@@ -45,24 +48,43 @@ class DiditWebhookController extends Controller
             ], 400);
         }
 
-        $verification = $data['decision']['id_verifications'][0];
-        $liveness = $data['decision']['liveness_checks'][0];
+        $status = data_get($data, 'status');
 
-        if (!$verification) {
-            return response()->json([
-                'message' => 'Missing verification data',
-            ], 400);
+        $verification = data_get(
+            $data,
+            'decision.id_verifications.0',
+            []
+        );
+
+        $liveness = data_get(
+            $data,
+            'decision.liveness_checks.0',
+            []
+        );
+
+        if (!is_array($verification)) {
+            $verification = [];
         }
 
-        $frontImageUrl = $verification['front_image'];
-        $backImageUrl = $verification['back_image'];
-        $faceImageUrl = $liveness['reference_image'];
+        if (!is_array($liveness)) {
+            $liveness = [];
+        }
 
         $frontImage = null;
         $backImage = null;
         $faceImage = null;
 
         try {
+            /*
+            |--------------------------------------------------------------------------
+            | Download Images
+            |--------------------------------------------------------------------------
+            */
+
+            $frontImageUrl = data_get($verification, 'front_image');
+            $backImageUrl = data_get($verification, 'back_image');
+            $faceImageUrl = data_get($liveness, 'reference_image');
+
             if ($frontImageUrl) {
                 $frontImage = $this->downloadTemporaryImage(
                     $frontImageUrl,
@@ -84,23 +106,22 @@ class DiditWebhookController extends Controller
                 );
             }
 
-            $frontImageId = null;
-            $backImageId = null;
+            /*
+            |--------------------------------------------------------------------------
+            | Upload Images to Google Drive
+            |--------------------------------------------------------------------------
+            */
+
+            $frontImageId = $frontImage
+                ? $this->googleDrive->upload($frontImage, 'front')
+                : null;
+
+            $backImageId = $backImage
+                ? $this->googleDrive->upload($backImage, 'back')
+                : null;
+
             $faceImageId = null;
-
-            if ($frontImage) {
-                $frontImageId = $this->googleDrive->upload(
-                    $frontImage,
-                    'front'
-                );
-            }
-
-            if ($backImage) {
-                $backImageId = $this->googleDrive->upload(
-                    $backImage,
-                    'back'
-                );
-            }
+            $profilePictureId = null;
 
             if ($faceImage) {
                 $faceImageId = $this->googleDrive->upload(
@@ -108,64 +129,111 @@ class DiditWebhookController extends Controller
                     'face'
                 );
 
-                $ProfilePictureId = $this->googleDrive->upload(
+                $profilePictureId = $this->googleDrive->upload(
                     $faceImage,
                     'profile'
                 );
             }
+
+            /*
+            |--------------------------------------------------------------------------
+            | Save Verification
+            |--------------------------------------------------------------------------
+            */
 
             $userVerification = UserVerification::updateOrCreate(
                 [
                     'user_id' => $userId,
                 ],
                 [
-                    'id_type' => $verification['document_type'],
-                    'id_number' => $verification['document_number'],
-                    'full_name' => $verification['full_name'],
-                    'date_of_birth' => $verification['date_of_birth'],
-                    'address' => $verification['address'],
+                    'id_type' => data_get($verification, 'document_type'),
+                    'id_number' => data_get($verification, 'document_number'),
+                    'full_name' => data_get($verification, 'full_name'),
+                    'date_of_birth' => data_get($verification, 'date_of_birth'),
+                    'address' => data_get($verification, 'address'),
                     'id_front_image' => $frontImageId,
                     'id_back_image' => $backImageId,
                     'face_image' => $faceImageId,
-                    'status' => $data['status'],
+                    'status' => $status,
                 ]
             );
 
+            /*
+            |--------------------------------------------------------------------------
+            | Update User
+            |--------------------------------------------------------------------------
+            */
+
             $user = $userVerification->user;
 
-            $user->update([
-                'profile_picture' => $ProfilePictureId,
-            ]);
-
-            if ($userVerification->status === 'Approved') {
-                $user->update([
-                    'is_verified' => true,
+            if (!$user) {
+                Log::error('Didit webhook: User not found', [
+                    'user_id' => $userId,
+                    'session_id' => data_get($data, 'session_id'),
                 ]);
 
-                $address = strtolower($verification['address'] ?? '');
-
-                if (str_contains($address, 'opol')) {
-                    $user->update([
-                        'is_resident' => true,
-                    ]);
-                } else {
-                    $user->update([
-                        'is_resident' => false,
-                    ]);
-                }
+                return response()->json([
+                    'message' => 'User not found',
+                ], 404);
             }
 
-        } catch (\Throwable $e) {
-            throw new \Exception(
-                $e->getMessage()
-            );
+            $userUpdates = [];
+
+            if ($profilePictureId) {
+                $userUpdates['profile_picture'] = $profilePictureId;
+            }
+
+            if ($status === 'Approved') {
+                $userUpdates['is_verified'] = true;
+
+                $address = Str::lower(
+                    data_get($verification, 'address', '')
+                );
+
+                $userUpdates['is_resident'] = Str::contains(
+                    $address,
+                    'opol'
+                );
+            } elseif ($status === 'Declined' || $status === 'Rejected') {
+                $userUpdates['is_verified'] = false;
+                $userUpdates['is_resident'] = false;
+            }
+
+            if (!empty($userUpdates)) {
+                $user->update($userUpdates);
+            }
+
+            Log::info('Didit webhook processed successfully', [
+                'user_id' => $userId,
+                'session_id' => data_get($data, 'session_id'),
+                'status' => $status,
+            ]);
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Webhook processed successfully',
+            ], 200);
+
+        } catch (Throwable $e) {
+            Log::error('Didit webhook processing failed', [
+                'user_id' => $userId,
+                'session_id' => data_get($data, 'session_id'),
+                'error' => $e->getMessage(),
+                'file' => $e->getFile(),
+                'line' => $e->getLine(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Webhook processing failed',
+            ], 500);
+
         } finally {
             foreach ([
                 $frontImage,
                 $backImage,
                 $faceImage,
             ] as $file) {
-
                 if ($file instanceof UploadedFile) {
                     $path = $file->getRealPath();
 
@@ -181,14 +249,16 @@ class DiditWebhookController extends Controller
         string $payload,
         ?string $signature
     ): bool {
-        if (!$signature) {
+        $secret = config('services.didit.webhook_secret');
+
+        if (!$signature || !$secret) {
             return false;
         }
 
         $expected = hash_hmac(
             'sha256',
             $payload,
-            config('services.didit.webhook_secret')
+            $secret
         );
 
         return hash_equals($expected, $signature);
@@ -203,30 +273,34 @@ class DiditWebhookController extends Controller
             ->get($url);
 
         if (!$response->successful()) {
-            throw new \Exception(
+            throw new \RuntimeException(
                 "Failed to download {$name} image. HTTP {$response->status()}"
             );
         }
 
-        $contentType = $response->header('Content-Type');
+        $contentType = strtolower(
+            trim(explode(';', $response->header('Content-Type') ?? '')[0])
+        );
 
         $extension = match ($contentType) {
             'image/jpeg',
             'image/jpg' => 'jpg',
             'image/png' => 'png',
             'image/webp' => 'webp',
-            default => 'jpg',
+            default => throw new \RuntimeException(
+                "Invalid {$name} image content type: {$contentType}"
+            ),
         };
 
         $filename = $name . '_' . Str::uuid() . '.' . $extension;
+
         $directory = storage_path('app/temp');
+
         File::ensureDirectoryExists($directory);
+
         $path = $directory . '/' . $filename;
 
-        File::put(
-            $path,
-            $response->body()
-        );
+        File::put($path, $response->body());
 
         return new UploadedFile(
             $path,
