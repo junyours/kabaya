@@ -14,6 +14,7 @@ use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use RuntimeException;
 use Throwable;
 
 class ProcessDiditWebhook implements ShouldQueue
@@ -38,6 +39,15 @@ class ProcessDiditWebhook implements ShouldQueue
         $eventId = data_get($this->data, 'event_id');
         $status = data_get($this->data, 'status');
 
+        if (!$userId || !$status) {
+            Log::warning('Didit webhook: Missing required data', [
+                'session_id' => $sessionId,
+                'event_id' => $eventId,
+            ]);
+
+            return;
+        }
+
         $verification = data_get(
             $this->data,
             'decision.id_verifications.0',
@@ -53,9 +63,7 @@ class ProcessDiditWebhook implements ShouldQueue
         $verification = is_array($verification) ? $verification : [];
         $liveness = is_array($liveness) ? $liveness : [];
 
-        $frontImage = null;
-        $backImage = null;
-        $faceImage = null;
+        $temporaryFiles = [];
 
         try {
             $userVerification = UserVerification::firstOrNew([
@@ -77,43 +85,6 @@ class ProcessDiditWebhook implements ShouldQueue
             $frontImageUrl = data_get($verification, 'front_image');
             $backImageUrl = data_get($verification, 'back_image');
             $faceImageUrl = data_get($liveness, 'reference_image');
-
-            if ($frontImageUrl) {
-                $frontImage = $this->downloadTemporaryImage(
-                    $frontImageUrl,
-                    'front'
-                );
-            }
-
-            if ($backImageUrl) {
-                $backImage = $this->downloadTemporaryImage(
-                    $backImageUrl,
-                    'back'
-                );
-            }
-
-            if ($faceImageUrl) {
-                $faceImage = $this->downloadTemporaryImage(
-                    $faceImageUrl,
-                    'face'
-                );
-            }
-
-            $frontImageId = $frontImage
-                ? $googleDrive->upload($frontImage, 'front')
-                : $userVerification->id_front_image;
-
-            $backImageId = $backImage
-                ? $googleDrive->upload($backImage, 'back')
-                : $userVerification->id_back_image;
-
-            $faceImageId = $faceImage
-                ? $googleDrive->upload($faceImage, 'face')
-                : $userVerification->face_image;
-
-            $profilePictureId = $faceImage
-                ? $googleDrive->upload($faceImage, 'profile')
-                : null;
 
             $userVerification->fill([
                 'id_type' => data_get(
@@ -141,19 +112,93 @@ class ProcessDiditWebhook implements ShouldQueue
                     'address',
                     $userVerification->address
                 ),
-                'id_front_image' => $frontImageId,
-                'id_back_image' => $backImageId,
-                'face_image' => $faceImageId,
                 'status' => $status,
             ]);
 
             $userVerification->save();
 
-            $userUpdates = [];
+            /*
+             * FRONT ID IMAGE
+             */
+            if ($frontImageUrl && !$userVerification->id_front_image) {
+                $frontImage = $this->downloadTemporaryImage(
+                    $frontImageUrl,
+                    'front'
+                );
 
-            if ($profilePictureId) {
-                $userUpdates['profile_picture'] = $profilePictureId;
+                $temporaryFiles[] = $frontImage;
+
+                $userVerification->id_front_image = $googleDrive->upload(
+                    $frontImage,
+                    'front',
+                    null,
+                    true
+                );
+
+                $userVerification->save();
             }
+
+            /*
+             * BACK ID IMAGE
+             */
+            if ($backImageUrl && !$userVerification->id_back_image) {
+                $backImage = $this->downloadTemporaryImage(
+                    $backImageUrl,
+                    'back'
+                );
+
+                $temporaryFiles[] = $backImage;
+
+                $userVerification->id_back_image = $googleDrive->upload(
+                    $backImage,
+                    'back',
+                    null,
+                    true
+                );
+
+                $userVerification->save();
+            }
+
+            /*
+             * FACE IMAGE
+             */
+            if ($faceImageUrl && !$userVerification->face_image) {
+                $faceImage = $this->downloadTemporaryImage(
+                    $faceImageUrl,
+                    'face'
+                );
+
+                $temporaryFiles[] = $faceImage;
+
+                $userVerification->face_image = $googleDrive->upload(
+                    $faceImage,
+                    'face',
+                    null,
+                    true
+                );
+
+                $userVerification->save();
+
+                /*
+                 * Keep the profile copy private as well.
+                 * Do not expose biometric images publicly.
+                 */
+                $profilePictureId = $googleDrive->upload(
+                    $faceImage,
+                    'profile',
+                    null,
+                    true
+                );
+
+                $user->update([
+                    'profile_picture' => $profilePictureId,
+                ]);
+            }
+
+            /*
+             * USER VERIFICATION STATUS
+             */
+            $userUpdates = [];
 
             if ($status === 'Approved') {
                 $address = Str::lower(
@@ -161,11 +206,12 @@ class ProcessDiditWebhook implements ShouldQueue
                 );
 
                 $userUpdates['is_verified'] = true;
+
                 $userUpdates['is_resident'] = Str::contains(
                     $address,
                     'opol'
                 );
-            } elseif (in_array($status, ['Declined', 'Rejected'])) {
+            } elseif (in_array($status, ['Declined', 'Rejected'], true)) {
                 $userUpdates['is_verified'] = false;
                 $userUpdates['is_resident'] = false;
             }
@@ -187,24 +233,16 @@ class ProcessDiditWebhook implements ShouldQueue
                 'session_id' => $sessionId,
                 'event_id' => $eventId,
                 'error' => $e->getMessage(),
-                'file' => $e->getFile(),
-                'line' => $e->getLine(),
             ]);
 
             throw $e;
 
         } finally {
-            foreach ([
-                $frontImage,
-                $backImage,
-                $faceImage,
-            ] as $file) {
-                if ($file instanceof UploadedFile) {
-                    $path = $file->getRealPath();
+            foreach ($temporaryFiles as $file) {
+                $path = $file->getRealPath();
 
-                    if ($path && File::exists($path)) {
-                        File::delete($path);
-                    }
+                if ($path && File::exists($path)) {
+                    File::delete($path);
                 }
             }
         }
@@ -214,26 +252,48 @@ class ProcessDiditWebhook implements ShouldQueue
         string $url,
         string $name
     ): UploadedFile {
+        if (
+            !filter_var($url, FILTER_VALIDATE_URL) ||
+            parse_url($url, PHP_URL_SCHEME) !== 'https'
+        ) {
+            throw new RuntimeException(
+                "Invalid {$name} image URL."
+            );
+        }
+
         $response = Http::timeout(30)
             ->retry(3, 1000)
             ->get($url);
 
         if (!$response->successful()) {
-            throw new \RuntimeException(
+            throw new RuntimeException(
                 "Failed to download {$name} image. HTTP {$response->status()}"
             );
         }
 
+        $content = $response->body();
+
+        if (strlen($content) > 10 * 1024 * 1024) {
+            throw new RuntimeException(
+                "{$name} image exceeds the 10 MB limit."
+            );
+        }
+
         $contentType = strtolower(
-            trim(explode(';', $response->header('Content-Type') ?? '')[0])
+            trim(
+                explode(
+                    ';',
+                    $response->header('Content-Type') ?? ''
+                )[0]
+            )
         );
 
         $extension = match ($contentType) {
             'image/jpeg', 'image/jpg' => 'jpg',
             'image/png' => 'png',
             'image/webp' => 'webp',
-            default => throw new \RuntimeException(
-                "Invalid {$name} image content type: {$contentType}"
+            default => throw new RuntimeException(
+                "Invalid {$name} image content type."
             ),
         };
 
@@ -245,7 +305,11 @@ class ProcessDiditWebhook implements ShouldQueue
 
         $path = $directory . '/' . $filename;
 
-        File::put($path, $response->body());
+        if (File::put($path, $content) === false) {
+            throw new RuntimeException(
+                "Unable to save temporary {$name} image."
+            );
+        }
 
         return new UploadedFile(
             $path,

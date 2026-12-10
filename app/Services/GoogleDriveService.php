@@ -5,6 +5,7 @@ namespace App\Services;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use RuntimeException;
 
 class GoogleDriveService
@@ -15,6 +16,7 @@ class GoogleDriveService
   {
     $response = Http::asForm()
       ->timeout(30)
+      ->retry(3, 1000)
       ->post('https://oauth2.googleapis.com/token', [
         'client_id' => config('services.google.client_id'),
         'client_secret' => config('services.google.client_secret'),
@@ -25,16 +27,19 @@ class GoogleDriveService
     if (!$response->successful()) {
       Log::error('Google OAuth token request failed', [
         'status' => $response->status(),
-        'response' => $response->body(),
       ]);
 
-      throw new RuntimeException('Unable to obtain Google access token.');
+      throw new RuntimeException(
+        'Unable to obtain Google access token.'
+      );
     }
 
     $accessToken = $response->json('access_token');
 
     if (!$accessToken) {
-      throw new RuntimeException('Google did not return an access token.');
+      throw new RuntimeException(
+        'Google did not return an access token.'
+      );
     }
 
     return $accessToken;
@@ -46,7 +51,9 @@ class GoogleDriveService
     string $parentId
   ): string {
     if (!$parentId) {
-      throw new RuntimeException('Google Drive parent folder ID is missing.');
+      throw new RuntimeException(
+        'Google Drive parent folder ID is missing.'
+      );
     }
 
     $escapedName = str_replace(
@@ -57,7 +64,8 @@ class GoogleDriveService
 
     $response = Http::withToken($accessToken)
       ->timeout(30)
-      ->get($this->baseUrl . '/files', [
+      ->retry(3, 1000)
+      ->get("{$this->baseUrl}/files", [
         'q' => "name='{$escapedName}' and '{$parentId}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false",
         'fields' => 'files(id,name)',
         'pageSize' => 1,
@@ -66,10 +74,11 @@ class GoogleDriveService
     if (!$response->successful()) {
       Log::error('Google Drive folder lookup failed', [
         'status' => $response->status(),
-        'response' => $response->body(),
       ]);
 
-      throw new RuntimeException('Unable to find Google Drive folder.');
+      throw new RuntimeException(
+        'Unable to find Google Drive folder.'
+      );
     }
 
     $folderId = $response->json('files.0.id');
@@ -80,7 +89,7 @@ class GoogleDriveService
 
     $create = Http::withToken($accessToken)
       ->timeout(30)
-      ->post($this->baseUrl . '/files', [
+      ->post("{$this->baseUrl}/files", [
         'name' => $folderName,
         'mimeType' => 'application/vnd.google-apps.folder',
         'parents' => [$parentId],
@@ -89,49 +98,110 @@ class GoogleDriveService
     if (!$create->successful()) {
       Log::error('Google Drive folder creation failed', [
         'status' => $create->status(),
-        'response' => $create->body(),
       ]);
 
-      throw new RuntimeException('Unable to create Google Drive folder.');
+      throw new RuntimeException(
+        'Unable to create Google Drive folder.'
+      );
     }
 
     $folderId = $create->json('id');
 
     if (!$folderId) {
-      throw new RuntimeException('Google Drive did not return a folder ID.');
+      throw new RuntimeException(
+        'Google Drive did not return a folder ID.'
+      );
     }
 
     return $folderId;
   }
 
+  public function makePublic(
+    string $accessToken,
+    string $fileId
+  ): void {
+    $response = Http::withToken($accessToken)
+      ->timeout(30)
+      ->post(
+        "{$this->baseUrl}/files/{$fileId}/permissions",
+        [
+          'type' => 'anyone',
+          'role' => 'reader',
+        ]
+      );
+
+    if (!$response->successful()) {
+      Log::error('Google Drive public permission failed', [
+        'file_id' => $fileId,
+        'status' => $response->status(),
+      ]);
+
+      throw new RuntimeException(
+        'Unable to make Google Drive file publicly accessible.'
+      );
+    }
+  }
+
   public function upload(
     UploadedFile $file,
     string $folderName,
-    ?string $parentFolderId = null
+    ?string $parentFolderId = null,
+    bool $public = true
   ): string {
     if (!$file->isValid()) {
-      throw new RuntimeException('The uploaded file is invalid.');
+      throw new RuntimeException(
+        'The uploaded file is invalid.'
+      );
+    }
+
+    $parentFolderId ??= config(
+      'services.google.user_verification_folder_id'
+    );
+
+    if (!$parentFolderId) {
+      throw new RuntimeException(
+        'Google Drive verification folder is not configured.'
+      );
+    }
+
+    $allowedMimeTypes = [
+      'image/jpeg',
+      'image/png',
+      'image/webp',
+      'application/pdf',
+    ];
+
+    $mimeType = $file->getMimeType();
+
+    if (!in_array($mimeType, $allowedMimeTypes, true)) {
+      throw new RuntimeException(
+        'Unsupported file type.'
+      );
+    }
+
+    if ($file->getSize() > 10 * 1024 * 1024) {
+      throw new RuntimeException(
+        'File exceeds the maximum allowed size of 10 MB.'
+      );
     }
 
     $path = $file->getRealPath();
 
     if (!$path || !is_readable($path)) {
-      throw new RuntimeException('The uploaded file cannot be read.');
+      throw new RuntimeException(
+        'The uploaded file cannot be read.'
+      );
     }
 
     $content = file_get_contents($path);
 
     if ($content === false) {
-      throw new RuntimeException('Unable to read uploaded file contents.');
+      throw new RuntimeException(
+        'Unable to read uploaded file contents.'
+      );
     }
 
     $accessToken = $this->token();
-
-    $parentFolderId ??= config('services.google.user_verification_folder_id');
-
-    if (!$parentFolderId) {
-      throw new RuntimeException('Google Drive verification folder is not configured.');
-    }
 
     $folderId = $this->getOrCreateFolder(
       $accessToken,
@@ -139,12 +209,10 @@ class GoogleDriveService
       $parentFolderId
     );
 
-    $mimeType = $file->getMimeType() ?: 'application/octet-stream';
-
     $extension = $file->guessExtension() ?: 'bin';
 
     $metadata = json_encode([
-      'name' => $folderName . '_' . uniqid() . '.' . $extension,
+      'name' => Str::slug($folderName) . '_' . Str::uuid() . '.' . $extension,
       'mimeType' => $mimeType,
       'parents' => [$folderId],
     ], JSON_THROW_ON_ERROR);
@@ -158,10 +226,13 @@ class GoogleDriveService
       "--{$boundary}\r\n" .
       "Content-Type: {$mimeType}\r\n\r\n" .
       $content . "\r\n" .
-      "--{$boundary}--";
+      "--{$boundary}--\r\n";
 
     $response = Http::withToken($accessToken)
-      ->withBody($body, "multipart/related; boundary={$boundary}")
+      ->withBody(
+        $body,
+        "multipart/related; boundary={$boundary}"
+      )
       ->timeout(120)
       ->post(
         'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType'
@@ -170,17 +241,24 @@ class GoogleDriveService
     if (!$response->successful()) {
       Log::error('Google Drive upload failed', [
         'status' => $response->status(),
-        'response' => $response->body(),
         'folder' => $folderName,
       ]);
 
-      throw new RuntimeException('Failed to upload file to Google Drive.');
+      throw new RuntimeException(
+        'Failed to upload file to Google Drive.'
+      );
     }
 
     $fileId = $response->json('id');
 
     if (!$fileId) {
-      throw new RuntimeException('Google Drive did not return an uploaded file ID.');
+      throw new RuntimeException(
+        'Google Drive did not return an uploaded file ID.'
+      );
+    }
+
+    if ($public) {
+      $this->makePublic($accessToken, $fileId);
     }
 
     return $fileId;
